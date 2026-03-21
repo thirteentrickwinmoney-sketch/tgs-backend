@@ -2,101 +2,81 @@
 
 /**
  * TGS Payment Backend — server.js
- * Production-ready: Stripe Checkout + Google Play verification + Firebase
  *
  * Endpoints:
- *   GET  /health               — liveness check (Railway / Render probe)
- *   GET  /checkout             — create Stripe Checkout Session → 302 to Stripe
- *   GET  /payment/success      — Stripe success redirect (caught by WebView first)
- *   GET  /payment/cancel       — Stripe cancel redirect  (caught by WebView first)
- *   POST /verify-purchase      — validate Google Play OR Stripe purchase token
- *   POST /webhook/stripe       — Stripe event webhook (backup grant)
+ *   POST /verify-purchase   — validate a Google Play purchaseToken in real-time
+ *   GET  /checkout          — create a Stripe Checkout Session and redirect
+ *   POST /webhook/stripe    — handle Stripe events (checkout.session.completed)
+ *   GET  /health            — liveness check for hosting platforms
+ *
+ * Deploy on Railway / Render / Fly.io:
+ *   1. Push this folder to a GitHub repo
+ *   2. Connect the repo on railway.app (or render.com)
+ *   3. Set all .env.example variables as environment secrets
+ *   4. Done — the platform builds & starts with `npm start`
  */
 
 require('dotenv').config();
 
-const express = require('express');
-const cors    = require('cors');
-const Stripe  = require('stripe');
+const express    = require('express');
+const cors       = require('cors');
+const rateLimit  = require('express-rate-limit');
 const { google } = require('googleapis');
-const admin   = require('firebase-admin');
+const admin      = require('firebase-admin');
+const Stripe     = require('stripe');
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 1.  VALIDATE REQUIRED ENV VARS
-// ─────────────────────────────────────────────────────────────────────────────
-
-const REQUIRED = ['STRIPE_SECRET_KEY'];
-for (const v of REQUIRED) {
+// ── Validate required environment variables ───────────────────────────────────
+const REQUIRED_VARS = [
+  'STRIPE_SECRET_KEY'
+];
+for (const v of REQUIRED_VARS) {
   if (!process.env[v]) {
-    console.error(`[TGS] FATAL: Missing required env var: ${v}`);
+    console.error(`[TGS] ❌  Missing required env var: ${v}`);
     process.exit(1);
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 2.  INITIALISE STRIPE
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Initialize clients ────────────────────────────────────────────────────────
 
+// Stripe
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
   apiVersion: '2024-04-10',
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 3.  INITIALISE FIREBASE ADMIN (optional — graceful fallback)
-// ─────────────────────────────────────────────────────────────────────────────
-
+// Firebase Admin
 let firestore = null;
 try {
-  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
-  if (!raw || raw.includes('"project_id":"..."')) throw new Error('placeholder value');
-
-  const creds = JSON.parse(raw);
-  // Railway stores \n literally — unescape them
-  if (creds.private_key) {
-    creds.private_key = creds.private_key.replace(/\\n/g, '\n');
+  const fbCredentials = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  if (fbCredentials.private_key) {
+    fbCredentials.private_key = fbCredentials.private_key.replace(/\\n/g, '\n');
   }
-  admin.initializeApp({ credential: admin.credential.cert(creds) });
+  admin.initializeApp({
+    credential: admin.credential.cert(fbCredentials),
+  });
   firestore = admin.firestore();
-  console.log('[TGS] Firebase Admin initialised OK');
 } catch (e) {
-  console.warn('[TGS] Firebase Admin NOT configured:', e.message);
-  console.warn('[TGS] Purchases will not update Firestore — set FIREBASE_SERVICE_ACCOUNT_JSON');
+  console.warn("⚠️  Firebase Admin SDK not fully configured. Proceeding without it. Error: " + e.message);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 4.  INITIALISE GOOGLE PLAY DEVELOPER API (optional — graceful fallback)
-// ─────────────────────────────────────────────────────────────────────────────
-
+// Google Play Developer API (via Service Account)
 let androidPublisher = null;
 try {
-  const raw = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
-  if (!raw || raw.includes('"project_id":"..."')) throw new Error('placeholder value');
-
-  const creds = JSON.parse(raw);
-  if (creds.private_key) {
-    creds.private_key = creds.private_key.replace(/\\n/g, '\n');
+  const googleCredentials = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  if (googleCredentials.private_key) {
+    googleCredentials.private_key = googleCredentials.private_key.replace(/\\n/g, '\n');
   }
-  const auth = new google.auth.GoogleAuth({
-    credentials: creds,
+  const googleAuth = new google.auth.GoogleAuth({
+    credentials: googleCredentials,
     scopes: ['https://www.googleapis.com/auth/androidpublisher'],
   });
-  androidPublisher = google.androidpublisher({ version: 'v3', auth });
-  console.log('[TGS] Google Play Developer API initialised OK');
+  androidPublisher = google.androidpublisher({ version: 'v3', auth: googleAuth });
 } catch (e) {
-  console.warn('[TGS] Google Play API NOT configured:', e.message);
+  console.warn("⚠️  Google Play Developer API not fully configured. Proceeding without it. Error: " + e.message);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 5.  CONSTANTS
-// ─────────────────────────────────────────────────────────────────────────────
+const PACKAGE_NAME = process.env.ANDROID_PACKAGE_NAME;
 
-const PACKAGE_NAME = process.env.ANDROID_PACKAGE_NAME || 'com.lihov.plh';
-
-// Your backend's own public URL — used to build success/cancel redirect URLs
-// Set BACKEND_URL in Railway/Render env vars, e.g. https://tgs-backend.up.railway.app
-const BACKEND_URL = (process.env.BACKEND_URL || '').replace(/\/$/, '');
-
-// Maps Play product IDs → Stripe Price IDs
+// Stripe price map — maps Play product IDs → Stripe price IDs
 const PRICE_MAP = {
   tgs_pro_monthly:   process.env.STRIPE_PRICE_MONTHLY,
   tgs_pro_quarterly: process.env.STRIPE_PRICE_QUARTERLY,
@@ -104,210 +84,56 @@ const PRICE_MAP = {
   tgs_pro_lifetime:  process.env.STRIPE_PRICE_LIFETIME,
 };
 
-// ─────────────────────────────────────────────────────────────────────────────
-// 6.  EXPRESS SETUP
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Express setup ─────────────────────────────────────────────────────────────
 
 const app = express();
 
-// CORS — allow landing page + Android WebView (no Origin header)
-const allowedOrigins = (process.env.ALLOWED_ORIGINS || '')
-  .split(',').map(s => s.trim()).filter(Boolean);
-
+// CORS — allow your app landing page and the Android WebView
+const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim());
 app.use(cors({
-  origin: (origin, cb) => {
-    // Android WebView sends no Origin — always allow
-    if (!origin) return cb(null, true);
-    if (allowedOrigins.length === 0 || allowedOrigins.includes(origin)) return cb(null, true);
-    cb(new Error(`CORS: origin ${origin} not allowed`));
+  origin: (origin, callback) => {
+    // Allow requests with no origin (Android WebView, Postman)
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    callback(new Error('Not allowed by CORS'));
   },
-  methods: ['GET', 'POST', 'OPTIONS'],
 }));
 
-// Raw body for Stripe webhook signature verification — MUST be before express.json()
+// Raw body for Stripe webhook signature verification (must come before json())
 app.use('/webhook/stripe', express.raw({ type: 'application/json' }));
 
-// JSON body parser for all other routes
+// JSON body for all other routes
 app.use(express.json());
 
-// Basic security headers (no extra package needed)
-app.use((req, res, next) => {
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('X-Frame-Options', 'DENY');
-  next();
+// Set up rate limiting
+const apiLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, // 15 minutes
+  max: 100, // limit each IP to 100 requests per windowMs
+  message: 'Too many requests from this IP, please try again after 15 minutes'
 });
 
-// Simple request logger
-app.use((req, res, next) => {
-  console.log(`[TGS] ${new Date().toISOString()} ${req.method} ${req.path}`);
-  next();
-});
+// Apply rate limiting to critical endpoints
+app.use('/verify-purchase', apiLimiter);
+app.use('/api', apiLimiter);
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ROUTE: GET /health
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Routes ────────────────────────────────────────────────────────────────────
 
+/**
+ * GET /health
+ * Simple liveness check used by Railway / Render health probes.
+ */
 app.get('/health', (req, res) => {
-  res.json({
-    status:    'ok',
-    ts:        Date.now(),
-    firebase:  firestore       ? 'connected' : 'not configured',
-    playApi:   androidPublisher ? 'connected' : 'not configured',
-  });
+  res.json({ status: 'ok', ts: Date.now() });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ROUTE: GET /checkout
+// POST /verify-purchase
 //
-// Creates a Stripe Checkout Session and redirects the WebView to Stripe.
-// Called by WebPaymentManager.buildCheckoutUrl() inside WebCheckoutActivity.
+// Validates a Google Play purchaseToken against the Play Developer API.
+// Called by Android's PurchaseVerifier.kt immediately after a purchase.
 //
-// Query params: uid, plan, platform, success_url, cancel_url
+// Body: { uid, packageName, productId, purchaseToken }
+// Response: { valid: boolean, expiresAt?: number, reason?: string }
 // ─────────────────────────────────────────────────────────────────────────────
-
-app.get('/checkout', async (req, res) => {
-  const { uid, plan, platform, success_url, cancel_url } = req.query;
-
-  // ── Validate ──────────────────────────────────────────────────────────────
-  if (!uid || !plan) {
-    return res.status(400).send('Missing required params: uid, plan');
-  }
-
-  const priceId = PRICE_MAP[plan];
-  if (!priceId) {
-    return res.status(400).send(
-      `Unknown plan: "${plan}". Valid plans: ${Object.keys(PRICE_MAP).join(', ')}`
-    );
-  }
-
-  // Build redirect URLs — prefer what the app sent, fallback to own domain
-  const successUrl = success_url || (BACKEND_URL ? `${BACKEND_URL}/payment/success` : null);
-  const cancelUrl  = cancel_url  || (BACKEND_URL ? `${BACKEND_URL}/payment/cancel`  : null);
-
-  if (!successUrl || !cancelUrl) {
-    return res.status(400).send(
-      'Missing success_url / cancel_url. Either pass them as query params or set BACKEND_URL env var.'
-    );
-  }
-
-  // Stripe requires HTTPS for success/cancel URLs
-  if (!successUrl.startsWith('https://') || !cancelUrl.startsWith('https://')) {
-    return res.status(400).send(
-      'success_url and cancel_url must use HTTPS. Stripe rejects http:// and custom schemes.'
-    );
-  }
-
-  try {
-    const isLifetime = plan === 'tgs_pro_lifetime';
-
-    // Append Stripe's session ID placeholder to success URL
-    const successUrlWithSession =
-      `${successUrl}?plan=${encodeURIComponent(plan)}&session_id={CHECKOUT_SESSION_ID}`;
-
-    const sessionParams = {
-      mode:       isLifetime ? 'payment' : 'subscription',
-      line_items: [{ price: priceId, quantity: 1 }],
-      success_url: successUrlWithSession,
-      cancel_url:  cancelUrl,
-      metadata: {
-        uid,
-        plan,
-        platform: platform || 'android',
-      },
-    };
-
-    // customer_creation only valid in 'payment' mode — subscriptions auto-create
-    if (isLifetime) {
-      sessionParams.customer_creation = 'always';
-    }
-
-    // Pre-fill email from Firestore if available
-    if (firestore) {
-      try {
-        const userDoc = await firestore.collection('users').doc(uid).get();
-        if (userDoc.exists) {
-          const email = userDoc.data().email;
-          if (email) sessionParams.customer_email = email;
-        }
-      } catch (_) {
-        // Non-critical — Stripe form will ask for email
-      }
-    }
-
-    const session = await stripe.checkout.sessions.create(sessionParams);
-    console.log(`[TGS] Checkout session created: ${session.id} uid=${uid} plan=${plan}`);
-
-    // 303 See Other — redirects to Stripe-hosted checkout page
-    return res.redirect(303, session.url);
-
-  } catch (err) {
-    console.error('[TGS] /checkout error:', err.message);
-    return res.status(500).send(`Checkout failed: ${err.message}`);
-  }
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ROUTE: GET /payment/success
-// ROUTE: GET /payment/cancel
-//
-// These are the Stripe redirect targets. In the Android app, the WebView's
-// shouldOverrideUrlLoading() intercepts them BEFORE they load, so these routes
-// are never actually reached from the app. They exist as a safety fallback for
-// edge cases (browser flow, test from desktop, etc).
-// ─────────────────────────────────────────────────────────────────────────────
-
-app.get('/payment/success', (req, res) => {
-  const { plan, session_id } = req.query;
-  console.log(`[TGS] /payment/success hit — plan=${plan} session_id=${session_id} (fallback page)`);
-  res.send(`
-    <!DOCTYPE html><html><head>
-      <meta name="viewport" content="width=device-width,initial-scale=1">
-      <title>Payment Successful</title>
-      <style>
-        body{font-family:sans-serif;background:#0D1B2E;color:#fff;display:flex;
-             align-items:center;justify-content:center;height:100vh;margin:0;text-align:center}
-        h1{color:#7C3AED}p{color:#8899AA}
-      </style>
-    </head><body>
-      <div>
-        <h1>&#x2705; Payment Successful!</h1>
-        <p>Return to the app — your PRO access is being activated.</p>
-      </div>
-    </body></html>
-  `);
-});
-
-app.get('/payment/cancel', (req, res) => {
-  console.log('[TGS] /payment/cancel hit (fallback page)');
-  res.send(`
-    <!DOCTYPE html><html><head>
-      <meta name="viewport" content="width=device-width,initial-scale=1">
-      <title>Payment Cancelled</title>
-      <style>
-        body{font-family:sans-serif;background:#0D1B2E;color:#fff;display:flex;
-             align-items:center;justify-content:center;height:100vh;margin:0;text-align:center}
-        h1{color:#8899AA}p{color:#8899AA}
-      </style>
-    </head><body>
-      <div>
-        <h1>Payment Cancelled</h1>
-        <p>No charge was made. Return to the app to try again.</p>
-      </div>
-    </body></html>
-  `);
-});
-
-// ─────────────────────────────────────────────────────────────────────────────
-// ROUTE: POST /verify-purchase
-//
-// Called by Android's PurchaseVerifier.kt after:
-//   A) A Stripe Checkout session completes  (purchaseToken starts with "cs_")
-//   B) A Google Play purchase completes     (regular purchaseToken)
-//
-// Body:  { uid, packageName, productId, purchaseToken }
-// Reply: { valid: boolean, expiresAt?: number, reason?: string }
-// ─────────────────────────────────────────────────────────────────────────────
-
 app.post('/verify-purchase', async (req, res) => {
   const { uid, packageName, productId, purchaseToken } = req.body;
 
@@ -321,221 +147,304 @@ app.post('/verify-purchase', async (req, res) => {
   try {
     const isLifetime = productId === 'tgs_pro_lifetime';
 
-    // ── Path A: Stripe Checkout Session ──────────────────────────────────────
+    // ── Scenario A: Stripe Checkout Session (Web Fallback) ───────────────────
     if (purchaseToken.startsWith('cs_')) {
-      console.log(`[TGS] Verifying Stripe session: ${purchaseToken}`);
-
+      console.log(`[TGS] Verifying Stripe Session: ${purchaseToken}`);
       const session = await stripe.checkout.sessions.retrieve(purchaseToken);
-
+      
+      // status 'complete' and payment_status 'paid'
       if (session.status !== 'complete' || session.payment_status !== 'paid') {
-        return res.json({
-          valid:  false,
-          reason: `stripe_not_paid: status=${session.status} payment_status=${session.payment_status}`,
-        });
+        return res.json({ valid: false, reason: `stripe_status_${session.status}_${session.payment_status}` });
       }
 
-      // For subscriptions get expiry from the Stripe subscription object
+      // For subscriptions, get expiry
       let expiresAt = 0;
       if (!isLifetime && session.subscription) {
         try {
           const sub = await stripe.subscriptions.retrieve(session.subscription);
-          expiresAt = sub.current_period_end * 1000; // ms
-        } catch (_) {
-          expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000; // fallback 30 days
+          expiresAt = sub.current_period_end * 1000;
+        } catch (e) {
+          expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
         }
       }
 
-      await grantPro(uid, productId, `stripe_${session.id}`, expiresAt);
+      await grantProInFirestore(uid, productId, `stripe_${session.id}`, expiresAt);
       return res.json({ valid: true, expiresAt });
     }
 
-    // ── Path B: Google Play ───────────────────────────────────────────────────
+    // ── Scenario B: Google Play Billing (Primary) ────────────────────────────
     if (!androidPublisher) {
-      // Play API not configured — grant optimistically (dev/test mode)
-      console.warn('[TGS] Google Play API not configured — granting PRO in test mode');
-      const expiresAt = isLifetime ? 0 : Date.now() + 30 * 24 * 60 * 60 * 1000;
-      await grantPro(uid, productId, purchaseToken, expiresAt);
-      return res.json({ valid: true, expiresAt });
+      console.warn(`[TGS] ⚠️ Google Play API not configured. Creating TEST verification for ${productId}`);
+      const testExpiresAt = isLifetime ? 0 : Date.now() + 30 * 24 * 60 * 60 * 1000;
+      await grantProInFirestore(uid, productId, purchaseToken, testExpiresAt);
+      return res.json({ valid: true, expiresAt: testExpiresAt });
     }
 
     if (isLifetime) {
-      // One-time product
+      // One-time purchase — use products.get
       const { data } = await androidPublisher.purchases.products.get({
-        packageName: packageName || PACKAGE_NAME,
+        packageName,
         productId,
         token: purchaseToken,
       });
-      // purchaseState: 0=purchased, 1=cancelled, 2=pending
+
+      // purchaseState 0 = purchased, 1 = cancelled, 2 = pending
       if (data.purchaseState !== 0) {
         return res.json({ valid: false, reason: `purchase_state_${data.purchaseState}` });
       }
-      await grantPro(uid, productId, purchaseToken, 0);
+
+      await grantProInFirestore(uid, productId, purchaseToken, 0);
       return res.json({ valid: true, expiresAt: 0 });
 
     } else {
-      // Subscription
+      // Subscription — use subscriptions.get
       const { data } = await androidPublisher.purchases.subscriptions.get({
-        packageName:    packageName || PACKAGE_NAME,
+        packageName,
         subscriptionId: productId,
-        token:          purchaseToken,
+        token: purchaseToken,
       });
-      // paymentState: 0=pending, 1=received, 2=free trial, 3=pending-deferred
+
+      // paymentState: 0=pending, 1=received, 2=free trial, 3=pending deferred
       if (data.paymentState !== 1 && data.paymentState !== 2) {
         return res.json({ valid: false, reason: `payment_state_${data.paymentState}` });
       }
+
       const expiresAt = parseInt(data.expiryTimeMillis, 10);
       if (Date.now() > expiresAt) {
-        await revokePro(uid);
+        await revokeProInFirestore(uid);
         return res.json({ valid: false, reason: 'subscription_expired', expiresAt });
       }
-      await grantPro(uid, productId, purchaseToken, expiresAt);
+
+      await grantProInFirestore(uid, productId, purchaseToken, expiresAt);
       return res.json({ valid: true, expiresAt });
     }
 
   } catch (err) {
-    console.error('[TGS] /verify-purchase error:', err.message);
+    console.error('[TGS] verify-purchase error:', err.message);
+    // If Play API responds 404 the token is invalid / belongs to another user
     if (err.code === 404 || err.status === 404) {
       return res.json({ valid: false, reason: 'token_not_found' });
     }
+    // Unexpected server error — return 500 so the app uses optimistic fallback
     return res.status(500).json({ valid: false, reason: 'server_error' });
   }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// ROUTE: POST /webhook/stripe
+// GET /checkout
 //
-// Stripe sends events here. The most important is checkout.session.completed —
-// it fires even when the WebView fails to intercept the redirect, guaranteeing
-// the user gets PRO status.
+// Creates a Stripe Checkout Session for web-based purchase (fallback path).
+// Used by WebCheckoutActivity via WebPaymentManager.buildCheckoutUrl().
 //
-// Configure in Stripe Dashboard → Developers → Webhooks:
-//   URL:    https://YOUR_BACKEND/webhook/stripe
-//   Events: checkout.session.completed, customer.subscription.deleted
+// Query params: uid, plan, platform, success_url, cancel_url
+// Response: 302 redirect to Stripe hosted payment page
 // ─────────────────────────────────────────────────────────────────────────────
+app.get('/checkout', async (req, res) => {
+  const { uid, plan, platform, success_url, cancel_url } = req.query;
 
+  if (!uid || !plan || !success_url || !cancel_url) {
+    return res.status(400).send('Missing required query params: uid, plan, success_url, cancel_url');
+  }
+
+  const priceId = PRICE_MAP[plan];
+  if (!priceId) {
+    return res.status(400).send(`Unknown plan: ${plan}`);
+  }
+
+  try {
+    const isLifetime = plan === 'tgs_pro_lifetime';
+
+    const successUrlWithMeta =
+      `${success_url}?plan=${encodeURIComponent(plan)}&session_id={CHECKOUT_SESSION_ID}`;
+
+    const sessionParams = {
+      mode:        isLifetime ? 'payment' : 'subscription',
+      line_items:  [{ price: priceId, quantity: 1 }],
+      success_url: successUrlWithMeta,
+      cancel_url:  cancel_url,
+      metadata: {
+        uid,
+        plan,
+        platform: platform || 'android',
+      },
+    };
+
+    // customer_creation is only allowed in 'payment' mode.
+    // In 'subscription' mode, a customer is always created automatically.
+    if (isLifetime) {
+      sessionParams.customer_creation = 'always';
+    }
+
+    // Retrieve customer email from Firestore to pre-fill Stripe form
+    try {
+      const userDoc = await firestore.collection('users').doc(uid).get();
+      if (userDoc.exists) {
+        const email = userDoc.data().email;
+        if (email) sessionParams.customer_email = email;
+      }
+    } catch (e) {
+      // Non-critical — Stripe form will ask for email
+    }
+
+    const session = await stripe.checkout.sessions.create(sessionParams);
+    console.log(`[TGS] Checkout session created: ${session.id} for uid=${uid} plan=${plan}`);
+
+    // Redirect client to Stripe-hosted checkout page
+    return res.redirect(303, session.url);
+
+  } catch (err) {
+    console.error('[TGS] /checkout error:', err.message);
+    return res.status(500).send(`Checkout error: ${err.message}`);
+  }
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// POST /webhook/stripe
+//
+// Receives Stripe events. The most important one is checkout.session.completed
+// which fires when the web checkout flow succeeds. We grant PRO here so the
+// user gets access even if the app WebView fails to intercept the redirect.
+// ─────────────────────────────────────────────────────────────────────────────
 app.post('/webhook/stripe', async (req, res) => {
-  const sig           = req.headers['stripe-signature'];
-  const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+  const sig = req.headers['stripe-signature'];
 
   let event;
   try {
-    if (webhookSecret && !webhookSecret.includes('YOUR_WEBHOOK')) {
-      // Verified — production path
-      event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
-    } else {
-      // Secret not configured — parse raw body (safe only for local testing)
-      console.warn('[TGS] Webhook signature not verified — set STRIPE_WEBHOOK_SECRET in prod');
-      event = JSON.parse(req.body.toString());
+    const webhookSecret = process.env.STRIPE_WEBHOOK_SECRET;
+    if (!webhookSecret || webhookSecret.includes('YOUR_WEBHOOK_SIGNING_SECRET')) {
+      console.error('[TGS] CRITICAL SECURITY ERROR: STRIPE_WEBHOOK_SECRET is not configured. Rejecting webhook.');
+      return res.status(500).send('Server misconfiguration: missing webhook secret.');
     }
+    event = stripe.webhooks.constructEvent(req.body, sig, webhookSecret);
   } catch (err) {
     console.error('[TGS] Webhook signature failed:', err.message);
     return res.status(400).send(`Webhook Error: ${err.message}`);
   }
 
-  console.log(`[TGS] Webhook received: ${event.type}`);
+  if (event.type === 'checkout.session.completed') {
+    const session  = event.data.object;
+    const uid      = session.metadata?.uid;
+    const plan     = session.metadata?.plan;
 
-  try {
-    // ── checkout.session.completed ───────────────────────────────────────────
-    if (event.type === 'checkout.session.completed') {
-      const session = event.data.object;
-      const uid  = session.metadata?.uid;
-      const plan = session.metadata?.plan;
+    if (uid && plan) {
+      const isLifetime = plan === 'tgs_pro_lifetime';
 
-      if (uid && plan) {
-        const isLifetime = plan === 'tgs_pro_lifetime';
-        let expiresAt = 0;
-
-        if (!isLifetime && session.subscription) {
-          try {
-            const sub = await stripe.subscriptions.retrieve(session.subscription);
-            expiresAt = sub.current_period_end * 1000;
-          } catch (_) {
-            expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
-          }
+      // For subscriptions, get expiry from the subscription object
+      let expiresAt = 0;
+      if (!isLifetime && session.subscription) {
+        try {
+          const sub = await stripe.subscriptions.retrieve(session.subscription);
+          expiresAt = sub.current_period_end * 1000; // convert to ms
+        } catch (e) {
+          expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000; // fallback: 30 days
         }
-
-        await grantPro(uid, plan, `stripe_${session.id}`, expiresAt);
-        console.log(`[TGS] Webhook: PRO granted uid=${uid} plan=${plan}`);
       }
-    }
 
-    // ── customer.subscription.deleted (cancelled / expired) ──────────────────
-    if (event.type === 'customer.subscription.deleted') {
-      const sub = event.data.object;
-      const uid = sub.metadata?.uid;
-      if (uid) {
-        await revokePro(uid);
-        console.log(`[TGS] Webhook: PRO revoked uid=${uid}`);
-      }
+      await grantProInFirestore(uid, plan, `stripe_${session.id}`, expiresAt);
+      console.log(`[TGS] ✅ Stripe webhook: PRO granted uid=${uid} plan=${plan}`);
     }
+  }
 
-  } catch (err) {
-    console.error('[TGS] Webhook handler error:', err.message);
-    // Still return 200 so Stripe doesn't retry indefinitely
+  if (event.type === 'customer.subscription.deleted') {
+    // Subscription was cancelled / expired — revoke PRO
+    const sub = event.data.object;
+    const uid = sub.metadata?.uid;
+    if (uid) {
+      await revokeProInFirestore(uid);
+      console.log(`[TGS] Stripe webhook: PRO revoked uid=${uid}`);
+    }
   }
 
   res.json({ received: true });
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 404 catch-all
+// GET /api/v1/market/quote
+// GET /api/v1/market/time_series
+//
+// Proxies requests to TwelveData to hide the API key from the Android client.
 // ─────────────────────────────────────────────────────────────────────────────
+app.get('/api/v1/market/quote', async (req, res) => {
+  const { symbol } = req.query;
+  const apiKey = process.env.TWELVEDATA_API_KEY;
 
-app.use((req, res) => {
-  res.status(404).json({ error: 'not_found', path: req.path });
+  if (!symbol) return res.status(400).json({ error: 'Missing symbol' });
+  if (!apiKey) return res.status(500).json({ error: 'Server missing API Key' });
+
+  try {
+    const response = await fetch(`https://api.twelvedata.com/quote?symbol=${symbol}&apikey=${apiKey}`);
+    const data = await response.json();
+    return res.json(data);
+  } catch (err) {
+    console.error('[TGS] TwelveData /quote error:', err.message);
+    return res.status(500).json({ error: 'Failed to fetch quote' });
+  }
 });
 
-// ─────────────────────────────────────────────────────────────────────────────
-// FIRESTORE HELPERS
-// ─────────────────────────────────────────────────────────────────────────────
+app.get('/api/v1/market/time_series', async (req, res) => {
+  const { symbol, interval, outputsize } = req.query;
+  const apiKey = process.env.TWELVEDATA_API_KEY;
 
-async function grantPro(uid, planId, purchaseToken, expiresAt) {
-  if (!firestore) {
-    console.warn(`[TGS] Firestore not available — skipping grantPro for uid=${uid}`);
-    return;
+  if (!symbol) return res.status(400).json({ error: 'Missing symbol' });
+  if (!apiKey) return res.status(500).json({ error: 'Server missing API Key' });
+
+  const i = interval || '1h';
+  const size = outputsize || '60';
+
+  try {
+    const response = await fetch(`https://api.twelvedata.com/time_series?symbol=${symbol}&interval=${i}&outputsize=${size}&apikey=${apiKey}`);
+    const data = await response.json();
+    return res.json(data);
+  } catch (err) {
+    console.error('[TGS] TwelveData /time_series error:', err.message);
+    return res.status(500).json({ error: 'Failed to fetch time_series' });
   }
+});
+
+// ── Firestore helpers ─────────────────────────────────────────────────────────
+
+/**
+ * Writes isPro=true to the user's Firestore document.
+ */
+async function grantProInFirestore(uid, planId, purchaseToken, expiresAt) {
   try {
     await firestore.collection('users').doc(uid).set({
       isPro:         true,
       planId,
       purchaseToken,
       proExpiresAt:  expiresAt,
-      updatedAt:     Date.now(),
+      lastSeenAt:    Date.now(),
     }, { merge: true });
-    console.log(`[TGS] Firestore: PRO granted uid=${uid} plan=${planId}`);
   } catch (e) {
     console.error('[TGS] Firestore grantPro failed:', e.message);
   }
 }
 
-async function revokePro(uid) {
-  if (!firestore) return;
+/**
+ * Revokes PRO status in Firestore (subscription expired or cancelled).
+ */
+async function revokeProInFirestore(uid) {
   try {
     await firestore.collection('users').doc(uid).set({
       isPro:        false,
       proExpiresAt: 0,
-      updatedAt:    Date.now(),
+      lastSeenAt:   Date.now(),
     }, { merge: true });
-    console.log(`[TGS] Firestore: PRO revoked uid=${uid}`);
   } catch (e) {
     console.error('[TGS] Firestore revokePro failed:', e.message);
   }
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// START
-// ─────────────────────────────────────────────────────────────────────────────
+// ── Start server ──────────────────────────────────────────────────────────────
 
-const PORT = parseInt(process.env.PORT || '3000', 10);
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`[TGS] Server running on port ${PORT}`);
-  console.log(`[TGS] Endpoints:`);
-  console.log(`[TGS]   GET  /health`);
-  console.log(`[TGS]   GET  /checkout`);
-  console.log(`[TGS]   GET  /payment/success`);
-  console.log(`[TGS]   GET  /payment/cancel`);
-  console.log(`[TGS]   POST /verify-purchase`);
-  console.log(`[TGS]   POST /webhook/stripe`);
+const PORT = process.env.PORT || 3000;
+app.listen(PORT, () => {
+  console.log(`[TGS] 🚀 Payment backend running on port ${PORT}`);
+  console.log(`[TGS]    POST /verify-purchase`);
+  console.log(`[TGS]    GET  /checkout`);
+  console.log(`[TGS]    POST /webhook/stripe`);
+  console.log(`[TGS]    GET  /health`);
 });
 
 module.exports = app;
+  
