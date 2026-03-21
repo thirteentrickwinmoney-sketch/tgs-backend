@@ -46,7 +46,11 @@ const stripe = new Stripe(process.env.STRIPE_SECRET_KEY, {
 // Firebase Admin
 let firestore = null;
 try {
-  const fbCredentials = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON);
+  const fbEnv = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  const fbCredentials = fbEnv.trim().startsWith('{') 
+    ? JSON.parse(fbEnv) 
+    : require(require('path').resolve(fbEnv));
+
   if (fbCredentials.private_key) {
     fbCredentials.private_key = fbCredentials.private_key.replace(/\\n/g, '\n');
   }
@@ -61,7 +65,11 @@ try {
 // Google Play Developer API (via Service Account)
 let androidPublisher = null;
 try {
-  const googleCredentials = JSON.parse(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+  const googleEnv = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+  const googleCredentials = googleEnv.trim().startsWith('{')
+    ? JSON.parse(googleEnv)
+    : require(require('path').resolve(googleEnv));
+
   if (googleCredentials.private_key) {
     googleCredentials.private_key = googleCredentials.private_key.replace(/\\n/g, '\n');
   }
@@ -447,4 +455,5 @@ app.listen(PORT, () => {
 });
 
 module.exports = app;
-  
+
+      
